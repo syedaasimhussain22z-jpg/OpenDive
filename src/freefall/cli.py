@@ -1613,9 +1613,11 @@ async def _run_async(args, cfg: Config) -> int:
     if args.voice or args.voice_file or getattr(args, "live_voice", False):
         # Clear any unfinished tasks left over from earlier sessions so the
         # planner never re-activates an old cancelled/stuck command.
-        for rec in tasks.list():
-            if rec.status != "done":
-                tasks.done(rec.id)
+        recs = tasks.list()
+        if isinstance(recs, (list, tuple)):
+            for rec in recs:
+                if rec.status != "done":
+                    tasks.done(rec.id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
@@ -1642,6 +1644,10 @@ async def _run_async(args, cfg: Config) -> int:
             max_tokens=cfg.max_tokens,
             frames_per_turn=cfg.frames_per_turn,
             app_response_timeout_s=cfg.app_response_timeout_s,
+            replan_min_area=0.08 if (sys.platform == "win32" and live) else 0.02,
+            replan_threshold=0.85 if (sys.platform == "win32" and live) else 0.6,
+            replan_cooldown_s=3.0 if (sys.platform == "win32" and live) else 0.0,
+            replan_require_cmd=bool(sys.platform == "win32" and live),
             coordinate_space=cfg.coordinate_space,
             language=cfg.stt_language,
             dry_run=not live,

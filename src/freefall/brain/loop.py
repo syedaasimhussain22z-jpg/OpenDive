@@ -186,7 +186,10 @@ class BrainConfig:
     # ends verified and that turn's commands never run. None disables it.
     early_done_threshold: float | None = 0.8
     replan_check: bool | None = None  # default: on in live mode only
-    replan_min_area: float = 0.08  # changes smaller than this share of the frame never trigger needs_replan
+    replan_min_area: float = 0.02  # changes smaller than this share of the frame never trigger needs_replan
+    replan_threshold: float = 0.6
+    replan_cooldown_s: float = 0.0
+    replan_require_cmd: bool = False
     show_events: bool = True
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
@@ -2066,7 +2069,7 @@ class Brain:
         )
         norm_acts = [re.sub(r"#\d+", "#N", a) for a in acts]
         norm_prev = [re.sub(r"#\d+", "#N", a) for a in self._prev_actions]
-        if norm_acts == norm_prev and moved and not is_scroll_only:
+        if norm_acts == norm_prev and not moved and not is_scroll_only:
             self._same_batch_streak += 1
         else:
             self._same_batch_streak = 0
@@ -2081,16 +2084,16 @@ class Brain:
                 "stopped after repeating the same actions 3 times: " + "; ".join(acts)
             )[:300]
             return True
-        if self._same_batch_streak == 1:
-            self.feedback.append(
-                "You already ran those exact actions on the previous turn. Check the current screenshot "
-                "and proceed to the NEXT step instead of repeating them."
-            )
-        elif self._repeat_streak == 1:
+        if self._repeat_streak == 1:
             self.feedback.append(
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
+            )
+        elif self._same_batch_streak == 1:
+            self.feedback.append(
+                "You already ran those exact actions on the previous turn. Check the current screenshot "
+                "and proceed to the NEXT step instead of repeating them."
             )
         return False
 
@@ -2102,10 +2105,10 @@ class Brain:
         base = self.ring.newest()  # what the planner was shown
         while True:
             await asyncio.sleep(0.1)
-            if self._turn_commands == 0:
+            if self.cfg.replan_require_cmd and self._turn_commands == 0:
                 continue
             now_t = time.monotonic()
-            if now_t - last_check_t < 3.0:
+            if self.cfg.replan_cooldown_s and now_t - last_check_t < self.cfg.replan_cooldown_s:
                 continue
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
@@ -2130,7 +2133,7 @@ class Brain:
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
             )
-            if answers and (answers[0].probability or 0) >= 0.85:
+            if answers and (answers[0].probability or 0) >= self.cfg.replan_threshold:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
                 self.interrupt("needs_replan")

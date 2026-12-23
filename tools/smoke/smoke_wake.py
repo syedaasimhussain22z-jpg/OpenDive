@@ -1,7 +1,8 @@
 """Headless check of the wake-word logic (cli.strip_wake + VoicePipeline gate)."""
 import sys
+from pathlib import Path
 
-sys.path.insert(0, r"C:\Users\Admin\Documents\Default Project\freefall\src")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from freefall.cli import _is_noise_transcript, strip_wake
 from freefall.audio.voice import VoicePipeline
 

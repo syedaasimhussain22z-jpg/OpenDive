@@ -230,7 +230,8 @@ async def run_windows_live(
         ):
             while not stop_ev.is_set() and not killswitch.stopped:
                 try:
-                    pcm = await asyncio.wait_for(mic_q.get(), timeout=0.2)
+                    async with asyncio.timeout(0.2):
+                        pcm = await mic_q.get()
                 except TimeoutError:
                     continue
                 now = time.monotonic()

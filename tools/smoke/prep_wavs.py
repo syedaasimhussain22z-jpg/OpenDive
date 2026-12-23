@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, r"C:\Users\Admin\Documents\Default Project\freefall\src")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from freefall.audio.sources import read_wav, resample, write_wav
 
 D = str(Path(__file__).resolve().parent)  # w*.wav live next to this script

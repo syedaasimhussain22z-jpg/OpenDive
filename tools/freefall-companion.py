@@ -92,7 +92,7 @@ TRANSPARENT_KEY = "#010203"
 
 def _dpi_aware() -> None:
     try:
-        ctypes.windll.shcore.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -701,6 +701,7 @@ class Companion:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={**__import__("os").environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
             bufsize=1,
         )
         self.proc = proc

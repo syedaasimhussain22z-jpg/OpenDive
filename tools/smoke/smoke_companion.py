@@ -7,7 +7,7 @@ from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
-PATH = r"C:\Users\Admin\Documents\Default Project\freefall\tools\freefall-companion.py"
+PATH = str(Path(__file__).resolve().parents[2] / "tools" / "freefall-companion.py")
 spec = importlib.util.spec_from_file_location("ffcomp", PATH)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)

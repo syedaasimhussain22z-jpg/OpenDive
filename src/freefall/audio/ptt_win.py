@@ -90,7 +90,8 @@ async def ptt_utterances(
     ):
         while True:
             try:
-                pcm = await asyncio.wait_for(q.get(), timeout=0.1)
+                async with asyncio.timeout(0.1):
+                    pcm = await q.get()
             except TimeoutError:
                 pcm = b""
             held = is_ptt_held()
