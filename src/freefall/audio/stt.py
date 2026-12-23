@@ -161,7 +161,12 @@ class OpenAITranscription:
 
 
 class GeminiTranscription:
-    _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
+    _PROMPT = (
+        "Transcribe this audio verbatim. If it is a short desktop voice command, note common terms "
+        "like open, close, minimize, maximize, File Explorer, Chrome, Edge, Brave, WhatsApp, Telegram, "
+        "YouTube, Antigravity, new tab, scroll up, scroll down, pause, play, stop. "
+        "Return only the spoken words, or an empty string if there is no speech."
+    )
 
     def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
         self.model = (model or "gemini-3.5-flash-lite").removeprefix("models/")

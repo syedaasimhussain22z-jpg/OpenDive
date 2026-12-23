@@ -90,6 +90,9 @@ class OpenAICompatibleProvider:
                 and (not p["messages"] or p["messages"][-1].get("role") != "assistant")
             ):
                 p["messages"].append({"role": "assistant", "content": "<think>\n</think>\n"})
+                # Curb greedy repeat loops when thinking is bypassed (observed 200x press #23).
+                p["frequency_penalty"] = 0.5
+                p["presence_penalty"] = 0.3
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
         return p
