@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from typing import Any
 
@@ -385,6 +386,9 @@ class WindowsElementStore(ElementStore):
     def __init__(self, display: DisplayGeometry) -> None:
         super().__init__()
         self.display = display
+        # One dedicated worker thread prevents timed-out UIA COM reads from
+        # piling up threads in the default asyncio executor.
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="uia")
 
     async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.6) -> ElementTable | None:
         cur = self.latest
@@ -393,8 +397,8 @@ class WindowsElementStore(ElementStore):
         budget = max(timeout, 0.6)
         try:
             async with asyncio.timeout(budget):
-                table = await asyncio.to_thread(
-                    read_foreground_elements, self.display, width, height, seq
+                table = await asyncio.get_running_loop().run_in_executor(
+                    self._pool, read_foreground_elements, self.display, width, height, seq
                 )
         except Exception:
             return None

@@ -79,6 +79,17 @@ class OpenAICompatibleProvider:
         p = build_payload(self.model, messages, images, max_tokens)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
+            # Ollama's qwen3-vl-thinking renderer ignores `think: False` and
+            # `reasoning_effort: "none"`, burning max_tokens in `reasoning` with
+            # empty `content`. Prefill an empty think block ONLY for thinking
+            # qwen3-vl models (not `-instruct`, not other models/providers).
+            model_l = self.model.lower()
+            if (
+                "qwen3-vl" in model_l
+                and "instruct" not in model_l
+                and (not p["messages"] or p["messages"][-1].get("role") != "assistant")
+            ):
+                p["messages"].append({"role": "assistant", "content": "<think>\n</think>\n"})
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
         return p

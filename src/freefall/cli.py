@@ -1525,6 +1525,7 @@ async def _run_async(args, cfg: Config) -> int:
         live=live,
         confirmations=confirm_enabled,
         fast_path=cfg.risk_fast_path,
+        low_risk_el_press=(sys.platform == "win32"),
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     if args.voice or args.voice_file or getattr(args, "live_voice", False):

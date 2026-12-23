@@ -43,7 +43,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from ..providers.base import BLIP_MAX_WAIT_S, Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -2418,7 +2418,7 @@ class Brain:
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
-        blip_retried = False  # this turn was already planned again after a model blip
+        blip_retries = 0  # retries used on this turn after a model blip (max 2)
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -2505,16 +2505,17 @@ class Brain:
                     turn -= 1  # the same turn again
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
-                if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
+                if wait is not None and blip_retries < 2 and self._turn_commands == 0 and not self.killswitch.stopped:
                     # A model blip (busy, a 5xx, a timeout, a dropped stream)
                     # before any line of this turn went to the dispatcher:
-                    # nothing ran, so planning the turn once more is safe.
-                    # Once per turn; a second failure ends the run below.
-                    blip_retried = True
+                    # nothing ran, so planning the turn again with backoff is safe
+                    # (up to 2 retries, capped at BLIP_MAX_WAIT_S).
+                    blip_retries += 1
+                    wait = min(BLIP_MAX_WAIT_S, wait * blip_retries)
                     self.print(
-                        f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
+                        f"model call failed ({error_text(exc, limit=200)}); retry {blip_retries}/2 in {wait:g} s"
                     )
-                    self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
+                    self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait, attempt=blip_retries)
                     await self._blip_sleep(wait)
                     if self.killswitch.stopped:
                         result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -2527,7 +2528,11 @@ class Brain:
                     continue
                 result.status, result.error = "error", error_text(exc)
                 if self._model_failed and (step := next_step(exc)):
-                    tried = " after one retry" if blip_retried else ""
+                    tried = (
+                        f" after {blip_retries} {'retry' if blip_retries == 1 else 'retries'}"
+                        if blip_retries
+                        else ""
+                    )
                     result.error = f"{step} (the model call failed{tried}: {error_text(exc, limit=200)})"
                 if unreadable and reread:
                     result.error = (
@@ -2537,7 +2542,8 @@ class Brain:
                 if self._model_failed:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
-            reread = blip_retried = False
+            reread = False
+            blip_retries = 0
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

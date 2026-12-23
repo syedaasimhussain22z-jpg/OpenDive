@@ -58,9 +58,9 @@ def test_a_blip_before_any_line_is_planned_once_more(exc):
     assert waits == [1.0]
 
 
-def test_retry_after_is_honoured_up_to_five_seconds():
+def test_retry_after_is_honoured_up_to_ten_seconds():
     assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=3)) == 3
-    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=120)) == 5
+    assert blip_delay(ProviderError("HTTP 429 from x", status=429, retry_after=120)) == 10
     _, _, _, waits = run(ProviderError("HTTP 503 from x", status=503, retry_after=2.5), "click 1 1\n", max_turns=1)
     assert waits == [2.5]
     assert parse_retry_after("7") == 7 and parse_retry_after(" 1.5 ") == 1.5
@@ -68,17 +68,19 @@ def test_retry_after_is_honoured_up_to_five_seconds():
     assert parse_retry_after(None) is None
 
 
-def test_two_blips_in_a_row_stop_with_a_next_step():
+def test_three_blips_in_a_row_stop_with_a_next_step():
     result, provider, backend, waits = run(
+        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
         ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
         ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
         'click 1 1\ndone "never"\n',
     )
-    assert len(provider.calls) == 2, "one retry, never a second"
+    assert len(provider.calls) == 3, "two retries with backoff, never a third"
+    assert waits == [1.0, 2.0]
     assert _clicks(backend) == 0
     assert result.status == "error"
     assert result.error.startswith("Wait a minute or pick another model.")
-    assert "after one retry" in result.error and "HTTP 429" in result.error
+    assert "after 2 retries" in result.error and "HTTP 429" in result.error
 
 
 @pytest.mark.parametrize(

@@ -79,14 +79,30 @@ class ProviderError(RuntimeError):
 # not retried.
 BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
 BLIP_WAIT_S = 1.0
-BLIP_MAX_WAIT_S = 5.0
+BLIP_MAX_WAIT_S = 10.0
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+_RETRY_DELAY_RE = re.compile(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"')
 
 
 def parse_retry_after(value: str | None) -> float | None:
     """Retry-After in seconds (the delta form; an HTTP date is ignored)."""
     try:
         s = float((value or "").strip())
+    except ValueError:
+        return None
+    return s if s >= 0 and math.isfinite(s) else None
+
+
+def parse_retry_delay(body: bytes | str | None) -> float | None:
+    """Extract Gemini JSON `error.details[].retryDelay` (e.g. `"3.5s"`)."""
+    if not body:
+        return None
+    text = body.decode("utf-8", errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body)
+    m = _RETRY_DELAY_RE.search(text)
+    if not m:
+        return None
+    try:
+        s = float(m.group(1))
     except ValueError:
         return None
     return s if s >= 0 and math.isfinite(s) else None

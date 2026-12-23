@@ -103,10 +103,16 @@ async def ptt_utterances(
                     on_level = None
             if held:
                 if not was_held:
+                    while not q.empty():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
                     buf.clear()
                     was_held = True
                     if on_state is not None:
                         on_state(True)
+                    continue
                 if pcm:
                     buf.extend(pcm)
             elif was_held:

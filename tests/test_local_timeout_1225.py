@@ -83,7 +83,7 @@ def test_a_local_model_read_timeout_tells_the_linux_client_what_helps(monkeypatc
         async with client("dry-run", platform="linux") as (ws, s):
             s.cfg.provider = "ollama:qwen2.5vl:3b"
             await send(ws, "input.text.append", text="What app is open on my screen?")
-            return await until(ws, "error")
+            return await until(ws, "error", timeout=6)
 
     error = asyncio.run(run())
     assert "Timeout" in error["message"] or "time" in error["message"]

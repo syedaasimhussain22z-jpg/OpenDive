@@ -10,9 +10,9 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming, parse_retry_after
+from .base import ProviderError, StreamTiming, parse_retry_after, parse_retry_delay
 
-DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=30.0, pool=10.0)
+DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
 # over a minute before its first token on a modest GPU or the CPU, most of it
 # reading a large screenshot (public #1225). Nothing is billed and nothing
@@ -148,7 +148,7 @@ async def sse_json(
             raise ProviderError(
                 text,
                 status=resp.status_code,
-                retry_after=parse_retry_after(resp.headers.get("retry-after")),
+                retry_after=parse_retry_after(resp.headers.get("retry-after")) or parse_retry_delay(body),
             )
         pending: list[str] = []
         async for data in _sse_data(resp):
@@ -183,6 +183,6 @@ async def post_json(
         raise ProviderError(
             f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}",
             status=resp.status_code,
-            retry_after=parse_retry_after(resp.headers.get("retry-after")),
+            retry_after=parse_retry_after(resp.headers.get("retry-after")) or parse_retry_delay(resp.content),
         )
     return resp.json()

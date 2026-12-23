@@ -1854,6 +1854,34 @@ def risk_answer(answers, name: str) -> Answer | None:
     return None
 
 
+_LOW_RISK_ELEMENT_REJECT_RE = re.compile(
+    r"\b(?:send|delete|remove|pay|buy|order|post|submit|confirm|sign\s+out|log\s+out|password|install|uninstall|format)\b",
+    re.I,
+)
+_LOW_RISK_SENSITIVE_APP_WORDS = (
+    "whatsapp",
+    "telegram",
+    "gmail",
+    "outlook",
+    "slack",
+    "discord",
+    "messenger",
+    "instagram",
+    "twitter",
+    "x.com",
+    "linkedin",
+    "facebook",
+    "reddit",
+    "bank",
+    "checkout",
+    "payment",
+    "paypal",
+    "stripe",
+    "upi",
+)
+_LOW_RISK_NAV_KEYS = frozenset({"up", "down", "left", "right", "tab", "pageup", "pagedown", "esc", "escape"})
+
+
 class SafetyGate:
     def __init__(
         self,
@@ -1868,8 +1896,10 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        low_risk_el_press: bool = False,
     ):
         self.fast_path = fast_path
+        self.low_risk_el_press = low_risk_el_press
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2084,6 +2114,45 @@ class SafetyGate:
         names = element_names(el)
         return bool(names) and all(fast_name_ok(n) for n in names)
 
+    def low_risk_skip(
+        self,
+        cmd: Command,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        held: Iterable[str] = (),
+        context: str = "",
+        app: str | None = None,
+    ) -> str | None:
+        """Skip the decider ONLY for safe navigation keys or safe `#N` element
+        clicks outside sensitive apps. Never skips typing, Return/Ctrl+Enter,
+        Alt+F4, Delete, pixel clicks, risky-named elements, or sensitive apps."""
+        if not self.fast_path or self.mode == "off":
+            return None
+        if self.held_keys(held) or self.mouse_held(held):
+            return None
+        if cmd.verb == "press":
+            keys = {_unside(k) for k in cmd.args["keys"]}
+            if keys and keys <= _LOW_RISK_NAV_KEYS:
+                return f"navigation key {'+'.join(sorted(keys))}"
+            return None
+        if cmd.verb != "el_press" or not self.low_risk_el_press:
+            return None
+        el = command_element(cmd)
+        if not el or element_dialog(el) or self.floor(cmd, under, targets):
+            return None
+        names = element_names(el)
+        if (
+            not names
+            or not all(fast_name_ok(n) for n in names)
+            or any(_LOW_RISK_ELEMENT_REJECT_RE.search(n) for n in names)
+        ):
+            return None
+        # Check sensitive foreground app/page from passed app id/context
+        ctx_l = f"{app or ''}\n{context or ''}".lower()
+        if any(w in ctx_l for w in _LOW_RISK_SENSITIVE_APP_WORDS):
+            return None
+        return f"safe element {element_describe(el)}"
+
     def fast_allow(self, cmd: Command, held: Iterable[str] = ()) -> str | None:
         """First tier: why this command needs no decider call, or None. Only
         `press #N` on, and `type #N` into, an ordinary named text field."""
@@ -2194,6 +2263,9 @@ class SafetyGate:
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
+            skip_why = self.low_risk_skip(cmd, under, targets, held, context, app) if allow_fast else None
+            if skip_why is not None:
+                return Verdict("allow", f"low-risk skip: {skip_why}", None, 0.0, "low-risk skip", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
