@@ -544,7 +544,7 @@ def parse_line(
                 return bad("task add needs text")
             return Command("task", {"op": "add", "text": text}, raw, index)
         if sub in {"activate", "done"}:
-            tid = tail.strip().strip('"')
+            tid = tail.strip().strip('"').lstrip("#")
             if not re.fullmatch(r"[0-9]{1,18}", tid):
                 return bad(f"task {sub} needs a numeric ID")
             return Command("task", {"op": sub, "id": int(tid)}, raw, index)

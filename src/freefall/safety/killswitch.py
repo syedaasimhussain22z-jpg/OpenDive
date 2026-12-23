@@ -26,6 +26,11 @@ class KillSwitch:
             self.reason = reason
             self._stopped.set()
 
+    def reset(self) -> None:
+        """Clear a per-task stop so continuous voice mode can return to listening."""
+        self._stopped.clear()
+        self.reason = None
+
     @property
     def stopped(self) -> bool:
         return self._stopped.is_set()

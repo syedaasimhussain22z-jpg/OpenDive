@@ -12,7 +12,7 @@ from ..config import _is_loopback
 from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming, parse_retry_after
 
-DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
 # over a minute before its first token on a modest GPU or the CPU, most of it
 # reading a large screenshot (public #1225). Nothing is billed and nothing

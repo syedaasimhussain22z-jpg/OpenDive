@@ -7,6 +7,7 @@ import asyncio
 import errno
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -894,6 +895,492 @@ def watch_user_input(brain, executor, loop):
     return on_user_input
 
 
+# ------------------------------------------------------------ wake words ---
+# Continuous voice mode: an utterance must contain the wake word (or arrive
+# inside an activation window) before it becomes a task. The phrase may carry
+# a polite prefix ("hey ultron", "ok ultron", ...); everything after it is the
+# command. "hey ultron" alone only activates: freefall then listens for a
+# command for `wake_window_s` seconds without needing the word again.
+
+_WAKE_PREFIXES = ("hey", "ok", "okay", "hi", "hello")
+_WAKE_ALIASES: dict[str, tuple[str, ...]] = {
+    "ultron": ("ultron", "altron", "alltron", "oltron", "eltron", "electron", "ultra", "ultro", "old tron", "all tron"),
+}
+_NOISE_RE = re.compile(r"^[\d\s:.,;!?/\-–—]+$")
+
+
+def _is_noise_transcript(text: str) -> bool:
+    """True for empty strings, timestamp hallucinations like '00:00', or
+    transcripts containing no letters."""
+    s = (text or "").strip()
+    if not s or _NOISE_RE.match(s):
+        return True
+    return not any(ch.isalpha() for ch in s)
+
+
+_POLITE_LEAD = re.compile(
+    r"^(?:(?:ok(?:ay)?|hey|hi|yes|yeah|yep|sure|please|now|can you|could you|when you|will you|would you|just|alright|go ahead and)[ ,]+)+",
+    re.IGNORECASE,
+)
+_OBVIOUS_CMD_RE = re.compile(
+    r"^(?:open|close|launch|start|click|double[\s-]?click|right[\s-]?click|type|write|scroll|"
+    r"press|hit|minimize|maximize|restore|new tab|close tab|previous tab|next tab|"
+    r"go back|go forward|go to|switch to|search|find|draw|sketch|pause|play|resume|"
+    r"mute|unmute|refresh|reload|undo|redo|copy|paste|save|select all|delete|remove|clear|enter)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_obvious_command(text: str) -> bool:
+    """Fast-path check for clear imperative desktop commands so we skip the
+    extra ~800ms Gemini classifier round-trip."""
+    cleaned = _POLITE_LEAD.sub("", (text or "").strip()).strip()
+    return bool(_OBVIOUS_CMD_RE.match(cleaned))
+
+
+_WIN_APP_MAP: dict[str, str] = {
+    "brave": "brave.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "browser": "msedge.exe",
+    "notepad": "notepad.exe",
+    "paint": "mspaint.exe",
+    "ms paint": "mspaint.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "file explorer": "explorer.exe",
+    "explorer": "explorer.exe",
+    "files": "explorer.exe",
+    "telegram": "Telegram.exe",
+    "vscode": "Code.exe",
+    "vs code": "Code.exe",
+    "visual studio code": "Code.exe",
+    "settings": "ms-settings:",
+    "cmd": "cmd.exe",
+    "command prompt": "cmd.exe",
+    "powershell": "powershell.exe",
+    "whatsapp": "whatsapp:",
+    "spotify": "spotify:",
+    "antigravity": "Antigravity.exe",
+    "anti-gravity": "Antigravity.exe",
+    "antigravity desktop": "Antigravity.exe",
+    "anti-gravity desktop": "Antigravity.exe",
+    "opencode": "opencode-desktop.exe",
+    "open code": "opencode-desktop.exe",
+}
+
+
+def _resolve_windows_app(name: str) -> list[str] | None:
+    """Resolve a spoken Windows app name to its real executable (never a Setup/
+    Installer .exe in Downloads/Start Menu!). Returns a Popen argv list, or a
+    single-item URI list like ['ms-settings:'], or None if unknown."""
+    if sys.platform != "win32":
+        return None
+    norm = _POLITE_LEAD.sub("", (name or "").strip()).strip(" .!?")
+    norm = re.sub(r"^(?:the|my|a|an)\s+", "", norm, flags=re.IGNORECASE)
+    norm = re.sub(r"\s+(?:desktop\s+)?(?:browser|app|application|window|program)$", "", norm, flags=re.IGNORECASE).strip().lower()
+    target = _WIN_APP_MAP.get(norm)
+    if not target:
+        return None
+    if target.endswith(":"):
+        return [target]
+
+    def _safe_exe(p: str | None) -> bool:
+        if not p:
+            return False
+        low = p.lower()
+        return os.path.isfile(p) and "setup" not in low and "installer" not in low
+
+    # 1. Explicit known locations (e.g. Telegram Desktop, Brave, Chrome, Edge)
+    candidates = [
+        os.path.expandvars(rf"%APPDATA%\Telegram Desktop\{target}"),
+        os.path.expandvars(rf"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\{target}"),
+        rf"C:\Program Files\BraveSoftware\Brave-Browser\Application\{target}",
+        rf"C:\Program Files\Google\Chrome\Application\{target}",
+        rf"C:\Program Files (x86)\Microsoft\Edge\Application\{target}",
+        os.path.expandvars(rf"%LOCALAPPDATA%\Programs\Microsoft VS Code\{target}"),
+        os.path.expandvars(rf"%LOCALAPPDATA%\Programs\antigravity\{target}"),
+        os.path.expandvars(rf"%LOCALAPPDATA%\Programs\ai.opencode.desktop\{target}"),
+    ]
+    for c in candidates:
+        if os.path.basename(c).lower() == target.lower() and _safe_exe(c):
+            return [c]
+
+    # 2. Windows App Paths registry (exact installed binary, never Start Menu shortcuts)
+    try:
+        import winreg
+
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{target}") as k:
+                    val, _ = winreg.QueryValueEx(k, "")
+                    val = str(val).strip('"')
+                    if _safe_exe(val):
+                        return [val]
+            except OSError:
+                continue
+    except ImportError:
+        pass
+
+    # 3. PATH lookup
+    found = shutil.which(target)
+    if _safe_exe(found):
+        return [found]  # type: ignore[list-item]
+    return None
+
+
+_POLITE_TRAIL = re.compile(r"(?:\s+(?:also|too|now|please|as\s+well))+$", re.I)
+_INSTANT_SHORTCUTS: tuple[tuple[re.Pattern, str, str], ...] = (
+    (re.compile(r"^(?:open\s+(?:a\s+)?)?new\s+tab(?:\s+(?:in|on)(?:\s+(?:the\s+)?[\w-]+){1,2})?$", re.I), "ctrl+t", "Opened a new tab."),
+    (re.compile(r"^close\s+(?:(?:this|the)\s+)?(?:current\s+)?tab$", re.I), "ctrl+w", "Closed the current tab."),
+    (re.compile(r"^(?:go\s+back\s+to\s+(?:the\s+)?)?(?:previous|prev)\s+tab$", re.I), "ctrl+shift+tab", "Switched to previous tab."),
+    (re.compile(r"^(?:go\s+to\s+(?:the\s+)?)?next\s+tab$", re.I), "ctrl+tab", "Switched to next tab."),
+    (re.compile(r"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?page)?$", re.I), "ctrl+r", "Reloaded the page."),
+    (re.compile(r"^go\s+back$", re.I), "alt+left", "Went back."),
+)
+_WINDOW_SHORTCUT_RE = re.compile(
+    r"^(close|minimize|maximize|full[\s-]?screen)(?:\s+(?:(?:this|the)\s+)?(?!tab\b)([\w-]+(?:\s+[\w-]+){0,2}))?$",
+    re.I,
+)
+_GENERIC_WINDOW_WORDS = {"", "window", "app", "screen", "this", "it", "current"}
+
+
+def _foreground_title() -> str:
+    if sys.platform != "win32":
+        return ""
+    import ctypes
+
+    u32 = ctypes.windll.user32
+    hwnd = u32.GetForegroundWindow()
+    if not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(512)
+    u32.GetWindowTextW(hwnd, buf, 512)
+    return buf.value or ""
+
+
+def _foreground_matches(target_phrase: str, title: str | None = None) -> bool:
+    """True if `target_phrase` is generic ('window'/'app'/empty) or matches the
+    active foreground window title (fuzzy alphanumeric match for e.g. 'anti-gravity')."""
+    raw = (target_phrase or "").strip().lower()
+    if raw in _GENERIC_WINDOW_WORDS:
+        return True
+    fg = (title if title is not None else _foreground_title()).lower()
+    if not fg:
+        return False
+    norm_fg = re.sub(r"[^a-z0-9]+", "", fg)
+    norm_target = re.sub(r"\b(?:window|app|browser|screen)\b", "", raw).strip()
+    norm_target = re.sub(r"[^a-z0-9]+", "", norm_target)
+    if not norm_target:
+        return True
+    # Common alias: "explorer" / "fileexplorer" in Explorer titles
+    if "fileexplorer" in norm_target or norm_target == "explorer":
+        return "explorer" in norm_fg or "home" in fg or "downloads" in fg or "documents" in fg or "defaultproject" in norm_fg
+    return norm_target in norm_fg
+
+
+_PROTECTED_WIN_CLASSES = frozenset({
+    "TkTopLevel", "TkChild", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+})
+
+
+def _is_protected_hwnd(hwnd: int) -> bool:
+    """True for overlay/Tk windows, desktop shell, taskbar, or Freefall console windows."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    import ctypes
+
+    u32 = ctypes.windll.user32
+    cls_buf = ctypes.create_unicode_buffer(256)
+    u32.GetClassNameW(hwnd, cls_buf, 256)
+    if (cls_buf.value or "") in _PROTECTED_WIN_CLASSES:
+        return True
+    title_buf = ctypes.create_unicode_buffer(512)
+    u32.GetWindowTextW(hwnd, title_buf, 512)
+    tl = (title_buf.value or "").lower()
+    if "freefall" in tl and ("companion" in tl or "powershell" in tl or "cmd" in tl or "terminal" in tl):
+        return True
+    return False
+
+
+def _find_window_hwnd(target_phrase: str) -> int | None:
+    """Resolve a target window title to a visible top-level Win32 HWND.
+    Generic phrases return the foreground window; named phrases check the
+    foreground window first, then scan visible top-level windows."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.windll.user32
+    fg_hwnd = u32.GetForegroundWindow()
+    raw = (target_phrase or "").strip().lower()
+    if raw in _GENERIC_WINDOW_WORDS:
+        if not fg_hwnd or _is_protected_hwnd(fg_hwnd):
+            return None
+        return fg_hwnd
+
+    norm_target = re.sub(r"[^a-z0-9]+", "", raw)
+    if "fileexplorer" in norm_target or norm_target == "explorer":
+        def _is_explorer_hwnd(h: int) -> bool:
+            if not h or not u32.IsWindowVisible(h):
+                return False
+            cls_buf = ctypes.create_unicode_buffer(256)
+            u32.GetClassNameW(h, cls_buf, 256)
+            return (cls_buf.value or "") == "CabinetWClass"
+
+        if fg_hwnd and _is_explorer_hwnd(fg_hwnd):
+            return fg_hwnd
+        found_exp: list[int] = []
+        exp_cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _exp_cb(hwnd, _lparam):
+            if _is_explorer_hwnd(int(hwnd)):
+                found_exp.append(int(hwnd))
+                return False
+            return True
+
+        u32.EnumWindows(exp_cb_type(_exp_cb), 0)
+        return found_exp[0] if found_exp else None
+
+    if fg_hwnd and not _is_protected_hwnd(fg_hwnd):
+        buf = ctypes.create_unicode_buffer(512)
+        u32.GetWindowTextW(fg_hwnd, buf, 512)
+        if _foreground_matches(target_phrase, buf.value or ""):
+            return fg_hwnd
+
+    found: list[int] = []
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lparam):
+        if not u32.IsWindowVisible(hwnd) or _is_protected_hwnd(int(hwnd)):
+            return True
+        buf = ctypes.create_unicode_buffer(512)
+        u32.GetWindowTextW(hwnd, buf, 512)
+        title = (buf.value or "").strip()
+        if not title:
+            return True
+        if _foreground_matches(target_phrase, title):
+            found.append(int(hwnd))
+            return False
+        return True
+
+    u32.EnumWindows(enum_proc_type(_cb), 0)
+    return found[0] if found else None
+
+
+_STOP_ONLY_RE = re.compile(
+    r"^(?:(?:stop|cancel|abort|halt|never\s*mind|quit\s+that|forget\s+it)[ ,.!?]*)+$",
+    re.I,
+)
+_MEDIA_SHORTCUT_RE = re.compile(
+    r"^(pause|play|resume|unpause|mute|unmute)(?:\s+(?:the|this))?(?:\s+(?:video|youtube|music|audio|player))?$",
+    re.I,
+)
+_OPEN_ONLY_RE = re.compile(r"^open\s+(.+)$", re.I)
+_MULTI_STEP_RE = re.compile(r"\b(?:and|then|into|for|search|type|click|with|after|before)\b|[,;]", re.I)
+
+
+async def _try_instant_windows_action(task_text: str, executor, live: bool, out) -> str | None:
+    """Execute simple single-step Windows app launches and browser/window
+    shortcuts directly in ~50 ms (0 LLM turns, never clicks a Setup .exe)."""
+    if sys.platform != "win32":
+        return None
+    cleaned = _POLITE_LEAD.sub("", (task_text or "").strip()).strip(" .!?")
+    cleaned = _POLITE_TRAIL.sub("", cleaned).strip(" .!?")
+    cleaned = re.sub(r"^close\s+(minimize|maximize)\b", r"\1", cleaned, flags=re.I)
+    if not cleaned:
+        return None
+    if _STOP_ONLY_RE.match(cleaned):
+        out("instant: stop")
+        return "Stopped."
+    if _MULTI_STEP_RE.search(cleaned):
+        return None
+
+    mm = _MEDIA_SHORTCUT_RE.match(cleaned)
+    if mm and "youtube" in _foreground_title().lower():
+        verb = mm.group(1).lower()
+        if verb in ("mute", "unmute"):
+            key, summary = "m", "Toggled mute."
+        elif verb == "pause":
+            key, summary = "k", "Paused video."
+        else:
+            key, summary = "k", "Resumed video."
+        if live:
+            from .commands import parse_line
+
+            cmd = parse_line(f"press {key}")
+            if cmd is not None:
+                res = await executor.execute(cmd, None)
+                if res.error:
+                    return None
+        out(f"instant: press {key}")
+        return summary
+
+    for pat, chord, summary in _INSTANT_SHORTCUTS:
+        if pat.match(cleaned):
+            if live:
+                from .commands import parse_line
+
+                cmd = parse_line(f"press {chord}")
+                if cmd is not None:
+                    res = await executor.execute(cmd, None)
+                    if res.error:
+                        return None
+            out(f"instant: press {chord}")
+            return summary
+
+    wm = _WINDOW_SHORTCUT_RE.match(cleaned)
+    if wm:
+        verb = wm.group(1).lower()
+        target = (wm.group(2) or "").strip()
+        hwnd = _find_window_hwnd(target)
+        if verb == "close":
+            norm_target = re.sub(r"[^a-z0-9]+", "", target.lower())
+            if hwnd:
+                if live:
+                    import ctypes
+
+                    ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                out("instant: PostMessage WM_CLOSE")
+                return "Closed window."
+            if "fileexplorer" in norm_target or norm_target == "explorer":
+                out("instant: file explorer not open")
+                return "File Explorer is already closed."
+            return None
+        if not hwnd:
+            return None
+        if verb == "minimize":
+            if live:
+                import ctypes
+
+                ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            out("instant: ShowWindow minimize")
+            return "Minimized window."
+        if live:
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            u32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            u32.SetForegroundWindow(hwnd)
+        out("instant: ShowWindow maximize")
+        return "Maximized window."
+
+    m = _OPEN_ONLY_RE.match(cleaned)
+    if m:
+        app_name = m.group(1).strip()
+        argv = _resolve_windows_app(app_name)
+        if argv is not None:
+            if live:
+                import subprocess
+
+                try:
+                    if len(argv) == 1 and argv[0].endswith(":"):
+                        os.startfile(argv[0])  # type: ignore[attr-defined]
+                    else:
+                        subprocess.Popen(argv, close_fds=True)
+                except OSError:
+                    return None
+            out(f"instant: open {argv[0]}")
+            return f"Opened {app_name}."
+    return None
+
+
+async def _is_addressed_to_agent(text: str, cfg: Config) -> bool:
+    """Ask Gemini (tiny text-only call, ~200-400 ms) whether a spoken
+    transcript is a command for the desktop assistant (YES) or casual
+    conversation / background speech (NO). Fails closed on error."""
+    import httpx
+
+    key = cfg.api_key("gemini")
+    if not key:
+        return False
+    base_url = cfg.base_url("gemini")
+    prompt = (
+        "A voice-controlled Windows desktop assistant is listening. "
+        "Is the following spoken transcript a direct command or request to control "
+        "the computer or ask the assistant something (YES), or is it casual conversation "
+        "with another person, thinking aloud, or background speech (NO)? "
+        "Reply with only YES or NO.\n"
+        f"Transcript: {text}"
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 64,
+            "thinkingConfig": {"thinkingLevel": "minimal"},
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(4.0)) as client:
+            resp = await client.post(
+                f"{base_url}/models/gemini-3.1-flash-lite:generateContent",
+                headers={"x-goog-api-key": key, "content-type": "application/json"},
+                json=payload,
+            )
+            if resp.status_code >= 400:
+                return False
+            data = resp.json()
+            parts = [
+                p.get("text", "")
+                for c in data.get("candidates", [])
+                for p in c.get("content", {}).get("parts", [])
+                if p.get("text") and not p.get("thought")
+            ]
+            answer = "".join(parts).strip().upper()
+            return answer.startswith("YES")
+    except Exception:
+        return False
+
+
+def _wake_re(wake_word: str) -> re.Pattern:
+    key = wake_word.lower().strip()
+    variants = _WAKE_ALIASES.get(key, (key,))
+    ordered = sorted({v.strip() for v in variants if v.strip()}, key=len, reverse=True)
+    alt = "|".join(re.escape(v) for v in ordered)
+    return re.compile(
+        rf"\b(?:(?:{'|'.join(_WAKE_PREFIXES)})[ ,]+)?(?:{alt})\b[ ,.;:!?]*",
+        re.IGNORECASE,
+    )
+
+
+def strip_wake(text: str, wake_word: str) -> tuple[bool, str]:
+    """(wake phrase found, transcript with the phrase removed). Everything
+    up to and including the wake phrase goes ("hey", "just ...", fillers
+    before the word are not commands); only the first occurrence is removed:
+    'hey ultron, open chrome' -> (True, 'open chrome'). No wake word ->
+    (False, text as-is)."""
+    m = _wake_re(wake_word).search(text)
+    if m is None:
+        return False, text.strip()
+    rest = text[m.end():].strip()
+    return True, rest.lstrip(",.;:!?- ").strip()
+
+
+class _VoiceContinuation:
+    """Continuous voice mode: the pipeline delivers every final utterance to
+    the future the loop armed last. One future at a time; deliver/fail are
+    no-ops when nothing is armed (between tasks)."""
+
+    def __init__(self) -> None:
+        self.fut: asyncio.Future | None = None
+
+    def arm(self) -> asyncio.Future:
+        self.fut = asyncio.get_running_loop().create_future()
+        return self.fut
+
+    def deliver(self, text: str) -> None:
+        if self.fut is not None and not self.fut.done():
+            self.fut.set_result(text)
+
+    def fail(self, exc: BaseException) -> None:
+        if self.fut is not None and not self.fut.done():
+            self.fut.set_exception(exc)
+
+
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
@@ -945,7 +1432,12 @@ async def _run_async(args, cfg: Config) -> int:
         return 2
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
-    executor = Executor(exec_backend, clock, killswitch, live=live)
+    win_elements = None
+    if sys.platform == "win32":
+        from .act.uia_win import WindowsElementStore
+
+        win_elements = WindowsElementStore(display)
+    executor = Executor(exec_backend, clock, killswitch, live=live, elements=win_elements)
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:
@@ -973,17 +1465,79 @@ async def _run_async(args, cfg: Config) -> int:
     )
     capturer.start()
 
+    confirm_enabled = cfg.confirmations and not getattr(args, "no_confirm", False)
+
+    _SENSITIVE_APP_WORDS = (
+        "whatsapp", "telegram", "gmail", "outlook", "mail", "slack",
+        "discord", "teams", "messenger", "messages", "linkedin", "twitter",
+        "instagram", "facebook",
+    )
+    _SENSITIVE_REASON_WORDS = (
+        "delete", "remove", "pay", "buy", "purchase", "password",
+        "credential", "shell", "destructive", "send", "email", "mail",
+        "post", "publish",
+    )
+
+    async def _smart_confirm(cmd, verdict) -> bool:
+        reason = (getattr(verdict, "reason", "") or "").lower()
+        raw_cmd = (getattr(cmd, "raw", "") or "").lower()
+        # Guard window closes against protected windows and repeated Alt+F4 cascades.
+        if "quits or closes" in reason:
+            if sys.platform == "win32":
+                import ctypes
+
+                fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+                if _is_protected_hwnd(fg_hwnd):
+                    out(f"[deny] {cmd.raw} (protected window)")
+                    return False
+            if brain is not None and any("alt+f4" in c.lower() for c in brain.confirmed):
+                out(f"[deny] {cmd.raw} (already closed a window in this task)")
+                return False
+            out(f"[auto-allow] {cmd.raw} ({verdict.reason})")
+            return True
+        fg = _foreground_title().lower()
+        is_sensitive_app = any(w in fg for w in _SENSITIVE_APP_WORDS)
+        is_sensitive_reason = any(w in reason for w in _SENSITIVE_REASON_WORDS)
+        risk = getattr(verdict, "risk", None)
+        is_high_risk = risk is not None and risk >= cfg.risk_threshold
+        is_active_toggle = (
+            risk is not None
+            and risk < 0.25
+            and not is_sensitive_app
+            and (
+                "(active)" in reason
+                or "click to remove" in reason
+                or "(active)" in raw_cmd
+                or "click to remove" in raw_cmd
+            )
+        )
+        if is_active_toggle:
+            out(f"[auto-allow] {cmd.raw} ({verdict.reason})")
+            return True
+        if is_sensitive_app or is_sensitive_reason or is_high_risk:
+            return await terminal_confirm(cmd, verdict)
+        # Non-sensitive web/search/image-generation prompts (e.g. Google Search,
+        # Google Create Image) proceed without getting stuck on a Y/N popup.
+        out(f"[auto-allow] {cmd.raw} ({verdict.reason})")
+        return True
+
     gate = SafetyGate(
         decider,
         threshold=cfg.risk_threshold,
         timeout_s=cfg.risk_timeout_s,
         mode=cfg.risk_check,
-        confirm=terminal_confirm,
+        confirm=_smart_confirm,
         live=live,
-        confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
+        confirmations=confirm_enabled,
         fast_path=cfg.risk_fast_path,
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+    if args.voice or args.voice_file or getattr(args, "live_voice", False):
+        # Clear any unfinished tasks left over from earlier sessions so the
+        # planner never re-activates an old cancelled/stuck command.
+        for rec in tasks.list():
+            if rec.status != "done":
+                tasks.done(rec.id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
@@ -1000,6 +1554,7 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        elements=win_elements,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1016,16 +1571,29 @@ async def _run_async(args, cfg: Config) -> int:
         ),
     )
 
+    cont: _VoiceContinuation | None = None  # continuous voice mode: set below
+    task_active = False  # suppress mouse/key interrupts while idle in LISTENING
     monitor = None
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
-        on_user_input = watch_user_input(brain, executor, loop)
+        raw_on_user_input = watch_user_input(brain, executor, loop)
+
+        def on_user_input(kind, keycode=None, at=None):
+            if not task_active:
+                return
+            raw_on_user_input(kind, keycode, at)
+
+        def _kill_fired() -> None:
+            out("KILL SWITCH: Esc x2, stopping")
+            if cont is not None:
+                cont.deliver("")  # wake a loop waiting between tasks
+
         monitor = UserInputMonitor(
             killswitch,
             on_user_input=on_user_input if live else None,
-            on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
+            on_kill=lambda: loop.call_soon_threadsafe(_kill_fired),
         ).start()
         brain.user_idle = monitor.idle_for
         if monitor.error:
@@ -1046,12 +1614,178 @@ async def _run_async(args, cfg: Config) -> int:
 
     task_text = args.text
     voice_task = None
+    continuous = bool(getattr(args, "continuous", False)) and bool(args.voice or args.voice_file)
+    wake_word = str(getattr(args, "wake_word", "") or "ultron").strip().lower() or "ultron"
+    wake_window_s = float(getattr(args, "wake_window", 0) or 0.0) or 30.0
+    wake_until = 0.0
+
+    auto_mode = wake_word == "auto"
+
+    async def next_command() -> str | None:
+        """Wait for the next command utterance; return the task text, or None
+        when the session should stop (kill switch, voice source ended). In
+        `auto` mode, Gemini decides whether speech is a desktop command or
+        unrelated conversation (saying 'Ultron' still skips the check)."""
+        nonlocal wake_until
+        while True:
+            if killswitch.stopped:
+                return None
+            assert cont is not None
+            raw = await cont.arm()
+            if not raw:
+                return None
+            if _is_noise_transcript(raw):
+                tele.event("voice_ignored", text=raw, reason="noise")
+                continue
+            if auto_mode:
+                found, rest = strip_wake(raw, "ultron")
+                if found and rest:
+                    wake_until = 0.0
+                    return rest
+                if found:
+                    wake_until = time.monotonic() + wake_window_s
+                    out(f"wake: listening for a command ({wake_window_s:.0f}s window)")
+                    tele.event("voice_wake", window_s=wake_window_s)
+                    continue
+                if _is_obvious_command(raw):
+                    wake_until = 0.0
+                    return raw
+                if await _is_addressed_to_agent(raw, cfg):
+                    wake_until = 0.0
+                    return raw
+                tele.event("voice_ignored", text=raw)
+                out(f"ignored: {raw!r} — not addressed to assistant")
+                continue
+            found, rest = strip_wake(raw, wake_word)
+            if found and rest:
+                wake_until = 0.0
+                return rest
+            if found:
+                wake_until = time.monotonic() + wake_window_s
+                out(f"wake: listening for a command ({wake_window_s:.0f}s window)")
+                tele.event("voice_wake", window_s=wake_window_s)
+                continue
+            if time.monotonic() < wake_until:
+                return raw  # inside the activation window: speech is a command
+            tele.event("voice_ignored", text=raw)
+            out(f"ignored: {raw!r} — say '{wake_word}' to give a command")
+
+    def _reset_brain_for_next_task(new_task: str) -> None:
+        brain.interrupted.clear()
+        brain.feedback.clear()
+        brain.said.clear()
+        brain.timings.clear()
+        brain.extra_images.clear()
+        brain._done_summary = None
+        brain._last_mutating_cmd = None
+        brain._turn_commands = 0
+        brain._turn_verbs.clear()
+        brain._turn_strokes = 0
+        brain._stroke_points = 0
+        brain._stroke_capped = False
+        brain._refused_turn = False
+        brain._opened = None
+        brain._repeat_streak = 0
+        brain._same_batch_streak = 0
+        brain._refused_streak = 0
+        brain._prev_actions.clear()
+        brain._turn_actions.clear()
+        brain._turn_mutated = False
+        brain.transcript = [new_task]
+
+    speaker = None
+    if getattr(args, "speak", False) and sys.platform == "win32":
+        from .audio.tts_win import WindowsSpeaker
+
+        speaker = WindowsSpeaker()
+        if speaker.available:
+            out("voice out: Windows SAPI spoken replies on")
+
+    if getattr(args, "live_voice", False):
+        from .live.win_live import run_windows_live
+
+        try:
+            return await run_windows_live(
+                args,
+                cfg,
+                executor,
+                gate,
+                ring,
+                win_elements,
+                killswitch,
+                tele,
+                out,
+                _resolve_windows_app,
+            )
+        finally:
+            executor.release_all()
+            capturer.stop()
+            if monitor:
+                monitor.stop()
+            if speaker is not None:
+                speaker.close()
+            await aclose_all()
+            tele.close()
+            tasks.close()
+
     try:
-        if args.voice or args.voice_file:
+        ptt_mode = bool(getattr(args, "ptt", False)) and bool(args.voice) and not args.voice_file
+        if ptt_mode:
+            from .audio import make_stt
+            from .audio.ptt_win import ptt_utterances
+            from .audio.stt import missing_key
+
+            ptt_stt = make_stt(cfg.stt, cfg)
+            if missing_key(ptt_stt):
+                out(f"no key for speech to text {ptt_stt.name}")
+                return 2
+            out(f"ptt: hold Ctrl+Space to speak -> {ptt_stt.name} (Esc x2 stops)")
+            tele.event("voice_listening", wake_word="ptt", window_s=0.0)
+            ptt_gen = ptt_utterances(
+                on_level=lambda db: tele.event("voice_level", db=round(db, 1)),
+                on_state=lambda active: (
+                    out("wake: listening for a command (30s window)") if active else None
+                ),
+            )
+
+            async def _ptt_next() -> str | None:
+                while not killswitch.stopped:
+                    if speaker is not None:
+                        speaker.stop()
+                    try:
+                        pcm = await ptt_gen.__anext__()
+                    except StopAsyncIteration:
+                        return None
+                    try:
+                        text = (await ptt_stt.transcribe(pcm, 16000)).strip()
+                    except Exception as exc:
+                        out(f"speech-to-text failed ({exc}). Still listening.")
+                        continue
+                    if not text or _is_noise_transcript(text):
+                        tele.event("voice_ignored", text=text, reason="noise")
+                        continue
+                    out(f"voice final: {text!r}")
+                    return text
+                return None
+
+            next_command = _ptt_next  # type: ignore[assignment]
+            task_text = await next_command()
+            if task_text is None:
+                out("no utterance addressed to the agent; nothing to do")
+                return 1
+        elif args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
 
             try:
-                task_text = await _voice_start(args, cfg, decider, brain, out)
+                if continuous:
+                    cont = _VoiceContinuation()
+                    await _voice_start(
+                        args, cfg, decider, brain, out, tele,
+                        wake_words=["ultron"] if auto_mode else [wake_word], cont=cont,
+                    )
+                    task_text = await next_command()
+                else:
+                    task_text = await _voice_start(args, cfg, decider, brain, out, tele)
             except TranscriptionFailed as exc:
                 out(
                     f"speech-to-text failed: {exc}; check the speech-to-text service, its key and the network. Nothing to do"
@@ -1075,10 +1809,80 @@ async def _run_async(args, cfg: Config) -> int:
             return 2
         # The database outlives this process. A new request owns its notes,
         # even if a previous command left an unfinished task active.
+        from .brain.loop import RunResult
+
+        async def _run_task(text: str) -> RunResult:
+            nonlocal task_active
+            if speaker is not None:
+                speaker.stop()
+            instant_summary = await _try_instant_windows_action(text, executor, live, out)
+            if instant_summary is not None:
+                tele.event("run_done", status="done", summary=instant_summary, turns=0, commands=1, error=None)
+                if speaker is not None:
+                    speaker.say(instant_summary)
+                return RunResult("done", summary=instant_summary, turns=0, commands=1)
+            task_active = True
+            try:
+                res = await brain.run(text)
+            finally:
+                task_active = False
+            if speaker is not None and res.status == "done":
+                if brain.said:
+                    spoken = brain.said[-1] or ""
+                else:
+                    summary = (res.summary or "").strip()
+                    if "step_done" in summary or summary.lower().startswith("verified complete"):
+                        spoken = "Done."
+                    else:
+                        spoken = summary
+                if spoken:
+                    speaker.say(spoken)
+            elif speaker is not None and "HTTP 429" in (res.error or ""):
+                speaker.say("Rate limit reached, wait a few seconds.")
+            return res
+
+        def _is_fatal_stop() -> bool:
+            return killswitch.stopped and killswitch.reason in ("Esc pressed twice", "Ctrl+C")
+
         request = tasks.add(task_text, activate=True)
         brain.note_task_id = request.id
+        brain.interrupted.clear()
         out(f"task: {task_text}")
-        result = await brain.run(task_text)
+        result = await _run_task(task_text)
+        if continuous and killswitch.stopped and not _is_fatal_stop():
+            out(f"task stopped ({killswitch.reason}); returning to listening")
+            killswitch.reset()
+        while continuous and not _is_fatal_stop():
+            # Continuous voice: report this task, then open a short follow-up
+            # window so chained commands work without repeating the wake word.
+            out(
+                f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
+                + (f": {result.summary}" if result.summary else "")
+            )
+            if (record := tasks.get(request.id)) and record.status != "done":
+                tasks.done(request.id)
+            for rec in tasks.list():
+                if rec.status != "done":
+                    tasks.done(rec.id)
+            followup_s = min(wake_window_s, 15.0)
+            wake_until = time.monotonic() + followup_s
+            tele.event("voice_listening", wake_word=wake_word, window_s=followup_s)
+            out("listening: ready for next command")
+            try:
+                task_text = await next_command()
+            except Exception as exc:
+                out(f"voice input stopped: {exc}")
+                break
+            if task_text is None:
+                break
+            request = tasks.add(task_text, activate=True)
+            brain.note_task_id = request.id
+            _reset_brain_for_next_task(task_text)
+            out(f"task: {task_text}")
+            result = await _run_task(task_text)
+            if killswitch.stopped and not _is_fatal_stop():
+                out(f"task stopped ({killswitch.reason}); returning to listening")
+                killswitch.reset()
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
@@ -1093,6 +1897,8 @@ async def _run_async(args, cfg: Config) -> int:
             monitor.stop()
         if voice_task:
             voice_task.cancel()
+        if speaker is not None:
+            speaker.close()
         await aclose_all()
 
     if result.status == "unverified":
@@ -1124,9 +1930,13 @@ async def _run_async(args, cfg: Config) -> int:
     return 0 if result.status in ok else 1
 
 
-async def _voice_start(args, cfg: Config, decider, brain, out):
+async def _voice_start(
+    args, cfg: Config, decider, brain, out, tele=None, wake_words=None, cont=None
+):
     """Start the voice pipeline; return the first utterance addressed to us
-    (possibly a partial, before the user finished speaking)."""
+    (possibly a partial, before the user finished speaking). With `cont`
+    (continuous mode) the pipeline stays up and delivers every final
+    utterance to the continuation instead; this returns None at once."""
     from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
@@ -1154,6 +1964,10 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
     def on_intent(text: str) -> None:
         out(f"voice intent: {text!r}")
+        if cont is not None:
+            # Continuous mode acts on final transcripts only; the partial
+            # still marks the utterance fired so the final skips the decider.
+            return
         brain.task_from_partial = True
         if not first.done():
             first.set_result(text)
@@ -1161,6 +1975,13 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     def on_final(text: str) -> None:
         out(f"voice final: {text!r}")
         brain.add_utterance(text)
+        if cont is not None:
+            cont.deliver(text)
+
+    def on_level(db: float) -> None:
+        # Mic level for the companion UI. JSONL only: the terminal stays quiet.
+        if tele is not None:
+            tele.event("voice_level", db=round(db, 1))
 
     pipe = VoicePipeline(
         stt,
@@ -1168,8 +1989,14 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         partial_every_s=cfg.partial_every_s,
         on_intent=on_intent,
         on_final=on_final,
+        on_level=on_level,
         early=early_enabled(cfg),
+        wake_words=list(wake_words or []),
+        finals_raw=cont is not None,
+        speech_filter=(cont is not None and not args.voice_file),
     )
+    if hasattr(stt, "warm"):
+        asyncio.create_task(stt.warm())
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
 
@@ -1196,15 +2023,22 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             async with aclosing(source):
                 await pipe.run(source if args.voice_file else mic_with_feedback())
         except asyncio.CancelledError:
-            first.cancel()
+            if cont is not None:
+                cont.deliver("")
+            else:
+                first.cancel()
             raise
         except Exception as exc:
-            if not first.done():
+            if cont is not None:
+                cont.fail(exc)
+            elif not first.done():
                 first.set_exception(exc)
             elif not first.cancelled():
                 out(f"voice input stopped: {exc}")
         else:
-            if not first.done():
+            if cont is not None:
+                cont.deliver("")  # voice source ended: stop the loop
+            elif not first.done():
                 if pipe.stt_failures:
                     # Speech was heard and could not be transcribed: not the
                     # same as silence (public issue #166).
@@ -1221,6 +2055,8 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
     worker = asyncio.create_task(run_pipe())
     brain._voice_task = worker  # type: ignore[attr-defined]
+    if cont is not None:
+        return None  # continuous mode: the caller arms and awaits futures
     try:
         return await first
     except asyncio.CancelledError:
@@ -1486,6 +2322,43 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
+    r.add_argument(
+        "--continuous",
+        action="store_true",
+        help="voice mode: after each task keep listening for the next one "
+        "(until Esc twice stops everything)",
+    )
+    r.add_argument(
+        "--wake-word",
+        default="ultron",
+        help="word that activates freefall in continuous voice mode (default: ultron)",
+    )
+    r.add_argument(
+        "--wake-window",
+        type=float,
+        default=30.0,
+        help="seconds a wake-word-only activation keeps freefall accepting commands (default: 30)",
+    )
+    r.add_argument(
+        "--ptt",
+        action="store_true",
+        help="push-to-talk mode: hold Ctrl+Space to speak (no wake word or VAD delay)",
+    )
+    r.add_argument(
+        "--speak",
+        action="store_true",
+        help="speak short task summaries aloud on Windows (SAPI TTS)",
+    )
+    r.add_argument(
+        "--live-voice",
+        action="store_true",
+        help="full-duplex Gemini Live voice + screen session (gemini-live-duplex-1)",
+    )
+    r.add_argument(
+        "--live-model",
+        default="gemini-live-duplex-1",
+        help="model for --live-voice (default: gemini-live-duplex-1)",
+    )
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")

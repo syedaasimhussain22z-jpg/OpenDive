@@ -30,6 +30,61 @@ def rms_dbfs(pcm: bytes) -> float:
     return 20 * math.log10(math.sqrt(acc) / 32768.0)
 
 
+def is_human_speech(pcm: bytes, rate: int = 16000) -> bool:
+    """Fast local spectral check (<2 ms) distinguishing sustained human speech
+    from kitchen utensil clanks, knocks, sharp spikes, and low fan hum.
+
+    Splits PCM16 mono audio into 25 ms frames and counts frames that:
+    - are above -42 dBFS
+    - carry at least 48% of their >80 Hz power in the 300-3400 Hz vocal band
+    - carry at most 42% in the >3600 Hz metallic/ringing band
+    - have a speech-like zero-crossing rate (0.01 .. 0.28)
+
+    Returns True iff at least 200 ms (>=8 frames) look like human speech.
+    Falls back to True if numpy is unavailable.
+    """
+    if not pcm or rate <= 0:
+        return False
+    try:
+        import numpy as np
+    except ImportError:
+        return True
+
+    samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768.0
+    frame_len = max(1, int(rate * 0.025))  # 25 ms
+    min_voiced_frames = 8  # 200 ms
+    if len(samples) < frame_len * min_voiced_frames:
+        return False
+
+    freqs = np.fft.rfftfreq(frame_len, d=1.0 / rate)
+    above_dc = freqs >= 80.0
+    vocal_band = (freqs >= 300.0) & (freqs <= 3400.0)
+    high_band = freqs > 3600.0
+    window = np.hanning(frame_len).astype(np.float32)
+    rms_floor = 10.0 ** (-42.0 / 20.0)
+
+    voiced = 0
+    for start in range(0, len(samples) - frame_len + 1, frame_len):
+        frame = samples[start : start + frame_len]
+        rms = float(np.sqrt(np.mean(frame * frame)))
+        if rms < rms_floor:
+            continue
+        zcr = float(np.mean(frame[:-1] * frame[1:] < 0.0))
+        if not (0.01 <= zcr <= 0.28):
+            continue
+        power = np.abs(np.fft.rfft(frame * window)) ** 2
+        total_p = float(np.sum(power[above_dc]))
+        if total_p <= 1e-12:
+            continue
+        vocal_ratio = float(np.sum(power[vocal_band])) / total_p
+        high_ratio = float(np.sum(power[high_band])) / total_p
+        if vocal_ratio >= 0.48 and high_ratio <= 0.42:
+            voiced += 1
+            if voiced >= min_voiced_frames:
+                return True
+    return False
+
+
 @dataclass
 class VADEvent:
     kind: str  # start | speech | end

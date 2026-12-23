@@ -21,7 +21,7 @@ from ..decide.base import Decider
 from .early import EarlyTranscriber
 from .stt import STT
 from .utterance import clean_transcript
-from .vad import EnergyVAD
+from .vad import EnergyVAD, is_human_speech, rms_dbfs
 
 INTENT_COMPLETE = dq.Question(
     name="intent_complete",
@@ -87,6 +87,31 @@ class VoicePipeline:
     had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # Mic level feedback for companion UIs: dBFS of each chunk, throttled to
+    # `level_every_s`. Nothing is emitted by default; the caller decides.
+    on_level: Callable[[float], None] | None = None
+    level_every_s: float = 0.12
+    # Wake words: an utterance containing any of these is always treated as
+    # addressed to the agent, whatever the decider says (the caller strips the
+    # phrase and decides what the remainder means). Empty list = decider only.
+    wake_words: list[str] = field(default_factory=list)
+    # Continuous mode: every non-empty final goes to on_final raw — the
+    # caller's wake-word/activation-window logic decides what is a command,
+    # not the decider. Partials keep the usual gating (display only).
+    finals_raw: bool = False
+    # Optional spectral human-voice gate to drop utensil clanks, knocks and
+    # fan hum locally before calling STT (saves API calls & avoids "00:00").
+    speech_filter: bool = False
+
+    def wake_hit(self, text: str) -> bool:
+        """True when `text` contains one of the configured wake words
+        (word-boundary match, case-insensitive)."""
+        low = text.lower()
+        for w in self.wake_words:
+            w = w.lower().strip()
+            if w and re.search(rf"(?<!\w){re.escape(w)}(?!\w)", low):
+                return True
+        return False
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -123,6 +148,7 @@ class VoicePipeline:
         pending_fired = False
         accept_partials = False
         early: EarlyTranscriber | None = None
+        next_level = 0.0
 
         async def partial(pcm: bytes, rate: int) -> None:
             nonlocal pending_fired
@@ -136,9 +162,18 @@ class VoicePipeline:
             stt_ms = (time.perf_counter() - t0) * 1000
             ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
             self.events.append(ev)
-            if self._fired or len(text.split()) < self.min_words_for_intent:
+            if self._fired:
                 return
-            p, dms = await self._addressed(text, partial=True)
+            words = len(text.split())
+            wake = self.wake_hit(text)
+            # A wake word is an explicit address: it needs neither the decider
+            # nor a minimum request length ("hey ultron" alone activates).
+            if words < (2 if wake else self.min_words_for_intent):
+                return
+            if wake:
+                p, dms = 1.0, 0.0
+            else:
+                p, dms = await self._addressed(text, partial=True)
             if accept_partials and p is not None and p >= self.act_threshold and not self._fired:
                 self._fired = True
                 pending_fired = True
@@ -166,9 +201,21 @@ class VoicePipeline:
             async for pcm, rate in chunks:
                 if vad is None:
                     vad = EnergyVAD(rate=rate)
+                if self.on_level is not None:
+                    now_l = time.monotonic()
+                    if now_l >= next_level:
+                        next_level = now_l + self.level_every_s
+                        try:
+                            self.on_level(rms_dbfs(pcm))
+                        except Exception:
+                            # A broken meter must never take the voice loop down.
+                            self.on_level = None
                 # Copy the utterance so far only when we can submit it.
+                # In continuous (finals_raw) mode, partials are never acted on,
+                # so skipping them avoids piling up redundant STT calls.
                 partial_due = (
-                    accept_partials
+                    not self.finals_raw
+                    and accept_partials
                     and (pending is None or pending.done())
                     and time.monotonic() - last_partial >= self.partial_every_s
                 )
@@ -215,6 +262,9 @@ class VoicePipeline:
                 early.cancel()
 
     async def _final(self, pcm: bytes, rate: int, start: float, early: EarlyTranscriber | None = None) -> None:
+        if self.speech_filter and not is_human_speech(pcm, rate):
+            self.events.append(VoiceEvent("ignored", "", time.monotonic() - start))
+            return
         t0 = time.perf_counter()
         try:
             text = await early.take() if early is not None else None
@@ -230,7 +280,14 @@ class VoicePipeline:
         if not text:
             return
         fired = self._fired
-        p, dms = (1.0, 0.0) if fired else await self._addressed(text)
+        if self.finals_raw:
+            # Continuous mode: the caller decides, no decider round-trip.
+            p, dms = 1.0, 0.0
+        elif fired or self.wake_hit(text):
+            # Already fired, or a wake word: explicitly addressed, no decider.
+            p, dms = 1.0, 0.0
+        else:
+            p, dms = await self._addressed(text)
         # p is None only when a configured decider failed or gave no answer:
         # fail closed, so speech nobody judged as addressed never starts a task.
         if p is None:

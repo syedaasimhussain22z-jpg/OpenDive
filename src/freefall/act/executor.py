@@ -41,14 +41,24 @@ class ExecResult:
     opened_app: str | None = None
     # What an `open` opened, as the client reports it: app | folder | url | draft.
     opened_kind: str | None = None
+    # Final global display pixel targeted by this command (for live cursor sync).
+    screen_xy: tuple[float, float] | None = None
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch | None = None,
+        live: bool = False,
+        elements=None,
+    ):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self.elements = elements
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
@@ -59,8 +69,58 @@ class Executor:
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
-            # Only a client that sent the element table can act on its ids.
-            res.error = "element commands need a client with an element table"
+            table = self.elements.latest if self.elements is not None else None
+            el_arg = cmd.args.get("element")
+            if table is None:
+                el = None
+            elif isinstance(el_arg, dict):
+                el = el_arg
+            else:
+                el_id = cmd.args.get("el", el_arg)
+                el = table.get(el_id) if isinstance(el_id, int) else None
+            if el is None:
+                # Only a client (or local UIA store) with an element table can act on ids.
+                res.error = "element commands need a client with an element table"
+                return res
+            cx = el["x"] + el["w"] // 2
+            cy = el["y"] + el["h"] // 2
+            click_cmd = Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, raw=cmd.raw)
+            try:
+                mapping = Mapping.for_frame(frame) if frame is not None else None
+                res.events = plan_events(click_cmd, mapping, deepcopy(self.held))
+            except Exception as exc:
+                res.error = str(exc)
+                return res
+            if cmd.verb == "el_type":
+                text = cmd.args.get("text", "")
+                limit = getattr(self.backend, "max_type_chars", None)
+                if limit is not None:
+                    res.error = type_refusal(len(text), limit)
+                    if res.error:
+                        return res
+            try:
+                await self._post_events(res)
+                if cmd.verb == "el_type" and res.error is None:
+                    if self.live:
+                        await asyncio.sleep(0.06)
+                    type_cmd = Command("type", {"text": cmd.args.get("text", "")}, raw=cmd.raw)
+                    type_res = ExecResult(type_cmd)
+                    type_res.events = plan_events(type_cmd, mapping, deepcopy(self.held))
+                    await self._post_events(type_res)
+                    res.events.extend(type_res.events)
+                    if type_res.error:
+                        res.error = type_res.error
+            except BaseException:
+                self.release_all()
+                raise
+            if res.error:
+                self.release_all()
+            for ev in reversed(res.events):
+                if ev.kind in ("mouse_move", "mouse_down") and ev.x is not None and ev.y is not None:
+                    res.screen_xy = (float(ev.x), float(ev.y))
+                    break
+            res.posted_t = self.clock.now()
+            res.injected = self.live and res.error is None
             return res
         if cmd.verb == "open" and self.live:
             # Opening apps and folders is done by the Freefall app client.
@@ -94,6 +154,10 @@ class Executor:
             raise
         if res.error:
             self.release_all()
+        for ev in reversed(res.events):
+            if ev.kind in ("mouse_move", "mouse_down") and ev.x is not None and ev.y is not None:
+                res.screen_xy = (float(ev.x), float(ev.y))
+                break
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
         return res

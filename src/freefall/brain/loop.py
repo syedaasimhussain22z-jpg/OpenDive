@@ -186,7 +186,7 @@ class BrainConfig:
     # ends verified and that turn's commands never run. None disables it.
     early_done_threshold: float | None = 0.8
     replan_check: bool | None = None  # default: on in live mode only
-    replan_min_area: float = 0.02  # changes smaller than this share of the frame never trigger needs_replan
+    replan_min_area: float = 0.08  # changes smaller than this share of the frame never trigger needs_replan
     show_events: bool = True
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
@@ -518,6 +518,7 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._same_batch_streak = 0
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -1474,6 +1475,16 @@ class Brain:
                     self._skip_stopped(cmd, timing, held)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+        if getattr(res, "screen_xy", None) is not None:
+            sx, sy = res.screen_xy
+            timing.extra["screen_xy"] = [round(sx, 1), round(sy, 1)]
+            self._log(
+                "pointer",
+                x=round(sx, 1),
+                y=round(sy, 1),
+                click=cmd.verb in {"click", "double", "el_press", "el_focus", "el_type"},
+                verb=cmd.verb,
+            )
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
@@ -2047,12 +2058,35 @@ class Brain:
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
+        # Guard against repeating the exact same multi-step batch even when it
+        # changes the screen (e.g., opening 7 duplicate tabs). Ignore intentional
+        # scrolling commands so paging down still works.
+        is_scroll_only = all(
+            a.startswith(("scroll ", "press down", "press up", "press page_down", "press page_up")) for a in acts
+        )
+        norm_acts = [re.sub(r"#\d+", "#N", a) for a in acts]
+        norm_prev = [re.sub(r"#\d+", "#N", a) for a in self._prev_actions]
+        if norm_acts == norm_prev and moved and not is_scroll_only:
+            self._same_batch_streak += 1
+        else:
+            self._same_batch_streak = 0
         self._prev_actions = list(acts)
         if len(self._repeat_blocked) == len(acts):
             result.status = "stuck"
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
-        if self._repeat_streak == 1:
+        if self._same_batch_streak >= 2:
+            result.status = "stuck"
+            result.error = (
+                "stopped after repeating the same actions 3 times: " + "; ".join(acts)
+            )[:300]
+            return True
+        if self._same_batch_streak == 1:
+            self.feedback.append(
+                "You already ran those exact actions on the previous turn. Check the current screenshot "
+                "and proceed to the NEXT step instead of repeating them."
+            )
+        elif self._repeat_streak == 1:
             self.feedback.append(
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
@@ -2064,9 +2098,15 @@ class Brain:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
         checked_seq = 0
+        last_check_t = 0.0
         base = self.ring.newest()  # what the planner was shown
         while True:
             await asyncio.sleep(0.1)
+            if self._turn_commands == 0:
+                continue
+            now_t = time.monotonic()
+            if now_t - last_check_t < 3.0:
+                continue
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
                 continue
@@ -2085,11 +2125,12 @@ class Brain:
                 self.replans_skipped += 1
                 self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
                 continue
+            last_check_t = now_t
             plan = "; ".join(self.confirmed[-6:]) or self.task
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
             )
-            if answers and (answers[0].probability or 0) >= 0.6:
+            if answers and (answers[0].probability or 0) >= 0.85:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
                 self.interrupt("needs_replan")
@@ -2349,6 +2390,16 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self.confirmed.clear()
+        self.feedback.clear()
+        self.said.clear()
+        self.extra_images.clear()
+        self._changing_areas.clear()
+        self._turn_actions.clear()
+        self._prev_actions.clear()
+        self._repeat_streak = 0
+        self._same_batch_streak = 0
+        self._refused_streak = 0
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
