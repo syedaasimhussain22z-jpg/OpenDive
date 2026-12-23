@@ -254,7 +254,10 @@ async def run_windows_live(
                     break
             await asyncio.sleep(1.0)
 
+    last_table = None
+
     async def _handle_tool(call_id: str, name: str, targs: dict) -> dict:
+        nonlocal last_table
         if name == "open_app":
             app = str(targs.get("name") or "").strip()
             argv = resolve_app(app)
@@ -284,7 +287,9 @@ async def run_windows_live(
                 return {"ok": False, "elements": [], "note": "No UIA table available."}
             table = await win_elements.wait_for(frame.seq, frame.width, frame.height, timeout=0.6)
             if table is None:
+                last_table = None
                 return {"ok": True, "elements": [], "note": "No elements found; use coordinates."}
+            last_table = table
             lines = table.lines("norm1000", limit=120)
             return {"ok": True, "elements": lines, "count": len(lines)}
 
@@ -296,8 +301,12 @@ async def run_windows_live(
             if frame is None:
                 return {"ok": False, "error": "No screen frame yet."}
             table = None
-            if win_elements is not None:
+            if last_table is not None and last_table.fits(frame.width, frame.height):
+                table = last_table
+            elif win_elements is not None:
                 table = await win_elements.wait_for(frame.seq, frame.width, frame.height, timeout=0.6)
+                if table is not None:
+                    last_table = table
             parser = LineParser(width=frame.width, height=frame.height, space="norm1000", elements=table)
             done: list[str] = []
             errors: list[str] = []

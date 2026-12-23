@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -171,6 +172,38 @@ def _bstr_to_str(oleaut32, bstr_val: ctypes.c_void_p) -> str:
         oleaut32.SysFreeString(bstr_val)
 
 
+_PROTECTED_WIN_CLASSES = frozenset({
+    "TkTopLevel",
+    "TkChild",
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "ConsoleWindowClass",
+    "CASCADIA_HOSTING_WINDOW_CLASS",
+})
+_last_non_protected_hwnd: int = 0
+_OWN_PID_SET: set[int] = {os.getpid()}
+
+if sys.platform == "win32":
+    ctypes.windll.user32.GetForegroundWindow.restype = wintypes.HWND
+
+
+def _is_protected_hwnd(hwnd: int) -> bool:
+    if sys.platform != "win32" or not hwnd:
+        return False
+    u32 = ctypes.windll.user32
+    cls_buf = ctypes.create_unicode_buffer(256)
+    u32.GetClassNameW(hwnd, cls_buf, 256)
+    if (cls_buf.value or "") in _PROTECTED_WIN_CLASSES:
+        return True
+    pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value and int(pid.value) in _OWN_PID_SET:
+        return True
+    return False
+
+
 def read_foreground_elements(
     display: DisplayGeometry,
     frame_w: int,
@@ -183,6 +216,7 @@ def read_foreground_elements(
 ) -> ElementTable | None:
     """Snapshot actionable UI Automation elements of the foreground window
     mapped into frame pixel coordinates. Returns None on error or empty tree."""
+    global _last_non_protected_hwnd
     if sys.platform != "win32" or frame_w <= 0 or frame_h <= 0:
         return None
     if display.width_pt <= 0 or display.height_pt <= 0:
@@ -192,9 +226,14 @@ def read_foreground_elements(
     oleaut32 = ctypes.windll.oleaut32
     oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
 
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return None
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    if not hwnd or _is_protected_hwnd(hwnd):
+        if _last_non_protected_hwnd and user32.IsWindow(_last_non_protected_hwnd) and user32.IsWindowVisible(_last_non_protected_hwnd):
+            hwnd = _last_non_protected_hwnd
+        else:
+            return None
+    else:
+        _last_non_protected_hwnd = hwnd
     uia = _get_uia()
     if uia is None:
         return None

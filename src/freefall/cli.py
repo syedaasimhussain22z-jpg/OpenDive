@@ -1082,25 +1082,93 @@ def _foreground_matches(target_phrase: str, title: str | None = None) -> bool:
 
 
 _PROTECTED_WIN_CLASSES = frozenset({
-    "TkTopLevel", "TkChild", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    "TkTopLevel",
+    "TkChild",
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "ConsoleWindowClass",
+    "CASCADIA_HOSTING_WINDOW_CLASS",
 })
+_OWN_ANCESTOR_PIDS: set[int] | None = None
+
+if sys.platform == "win32":
+    import ctypes as _ct_fg
+    from ctypes import wintypes as _wt_fg
+
+    _ct_fg.windll.user32.GetForegroundWindow.restype = _wt_fg.HWND
+
+
+def _own_and_ancestor_pids() -> set[int]:
+    """Return {own PID} plus ancestor PIDs via Win32 Toolhelp snapshot."""
+    global _OWN_ANCESTOR_PIDS
+    if _OWN_ANCESTOR_PIDS is not None:
+        return _OWN_ANCESTOR_PIDS
+    pids = {os.getpid()}
+    if sys.platform != "win32":
+        _OWN_ANCESTOR_PIDS = pids
+        return pids
+    import ctypes
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    parents: dict[int, int] = {}
+    if snap and snap != ctypes.c_void_p(-1).value:
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            if k32.Process32FirstW(snap, ctypes.byref(entry)):
+                while True:
+                    parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                    if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+    cur = os.getpid()
+    for _ in range(16):
+        pp = parents.get(cur, 0)
+        if not pp or pp in pids:
+            break
+        pids.add(pp)
+        cur = pp
+    _OWN_ANCESTOR_PIDS = pids
+    return pids
 
 
 def _is_protected_hwnd(hwnd: int) -> bool:
-    """True for overlay/Tk windows, desktop shell, taskbar, or Freefall console windows."""
+    """True for overlay/Tk windows, desktop shell, taskbar, console classes, or
+    windows owned by this process or its ancestors."""
     if sys.platform != "win32" or not hwnd:
         return False
     import ctypes
+    from ctypes import wintypes
 
     u32 = ctypes.windll.user32
     cls_buf = ctypes.create_unicode_buffer(256)
     u32.GetClassNameW(hwnd, cls_buf, 256)
     if (cls_buf.value or "") in _PROTECTED_WIN_CLASSES:
         return True
-    title_buf = ctypes.create_unicode_buffer(512)
-    u32.GetWindowTextW(hwnd, title_buf, 512)
-    tl = (title_buf.value or "").lower()
-    if "freefall" in tl and ("companion" in tl or "powershell" in tl or "cmd" in tl or "terminal" in tl):
+    pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value and int(pid.value) in _own_and_ancestor_pids():
         return True
     return False
 
@@ -1201,6 +1269,11 @@ async def _try_instant_windows_action(task_text: str, executor, live: bool, out)
 
     mm = _MEDIA_SHORTCUT_RE.match(cleaned)
     if mm and "youtube" in _foreground_title().lower():
+        import ctypes
+
+        fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not fg_hwnd or _is_protected_hwnd(int(fg_hwnd)):
+            return None
         verb = mm.group(1).lower()
         if verb in ("mute", "unmute"):
             key, summary = "m", "Toggled mute."
@@ -1221,6 +1294,11 @@ async def _try_instant_windows_action(task_text: str, executor, live: bool, out)
 
     for pat, chord, summary in _INSTANT_SHORTCUTS:
         if pat.match(cleaned):
+            import ctypes
+
+            fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+            if not fg_hwnd or _is_protected_hwnd(int(fg_hwnd)):
+                return None
             if live:
                 from .commands import parse_line
 
