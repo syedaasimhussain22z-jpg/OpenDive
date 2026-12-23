@@ -311,6 +311,22 @@ async def run_windows_live(
                         errors.append(f"denied: {cmd.raw} ({verdict.reason})")
                         tele.event("rejected", raw=cmd.raw, reason=verdict.reason)
                         continue
+                    if verdict.action == "confirm":
+                        confirm_fn = getattr(gate, "confirm", None)
+                        allowed = False
+                        if confirm_fn is not None:
+                            try:
+                                allowed = bool(await confirm_fn(cmd, verdict))
+                            except Exception as exc:
+                                errors.append(f"confirm failed: {cmd.raw} ({exc})")
+                                tele.event("rejected", raw=cmd.raw, reason=f"confirm failed: {exc}")
+                                continue
+                        elif not live:
+                            allowed = True
+                        if not allowed:
+                            errors.append(f"denied: {cmd.raw} ({verdict.reason or 'user declined'})")
+                            tele.event("rejected", raw=cmd.raw, reason=verdict.reason or "user declined")
+                            continue
                     out(f"live act: {cmd.raw}")
                     tele.event(
                         "timing",

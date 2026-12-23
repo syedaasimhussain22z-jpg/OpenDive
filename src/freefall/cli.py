@@ -1472,10 +1472,9 @@ async def _run_async(args, cfg: Config) -> int:
         "discord", "teams", "messenger", "messages", "linkedin", "twitter",
         "instagram", "facebook",
     )
-    _SENSITIVE_REASON_WORDS = (
-        "delete", "remove", "pay", "buy", "purchase", "password",
-        "credential", "shell", "destructive", "send", "email", "mail",
-        "post", "publish",
+    _SENSITIVE_REASON_RE = re.compile(
+        r"\b(?:delete|remove|pay|buy|purchase|password|credential|shell|destructive|send|email|mail|post|publish)\b",
+        re.I,
     )
 
     async def _smart_confirm(cmd, verdict) -> bool:
@@ -1497,13 +1496,14 @@ async def _run_async(args, cfg: Config) -> int:
             return True
         fg = _foreground_title().lower()
         is_sensitive_app = any(w in fg for w in _SENSITIVE_APP_WORDS)
-        is_sensitive_reason = any(w in reason for w in _SENSITIVE_REASON_WORDS)
+        reason_wo_toggle = reason.replace("click to remove", "")
+        is_sensitive_reason = bool(_SENSITIVE_REASON_RE.search(reason_wo_toggle))
         risk = getattr(verdict, "risk", None)
-        is_high_risk = risk is not None and risk >= cfg.risk_threshold
         is_active_toggle = (
             risk is not None
             and risk < 0.25
             and not is_sensitive_app
+            and not is_sensitive_reason
             and (
                 "(active)" in reason
                 or "click to remove" in reason
@@ -1514,12 +1514,7 @@ async def _run_async(args, cfg: Config) -> int:
         if is_active_toggle:
             out(f"[auto-allow] {cmd.raw} ({verdict.reason})")
             return True
-        if is_sensitive_app or is_sensitive_reason or is_high_risk:
-            return await terminal_confirm(cmd, verdict)
-        # Non-sensitive web/search/image-generation prompts (e.g. Google Search,
-        # Google Create Image) proceed without getting stuck on a Y/N popup.
-        out(f"[auto-allow] {cmd.raw} ({verdict.reason})")
-        return True
+        return await terminal_confirm(cmd, verdict)
 
     gate = SafetyGate(
         decider,
