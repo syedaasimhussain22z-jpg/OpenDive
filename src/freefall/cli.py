@@ -1251,7 +1251,9 @@ _OPEN_ONLY_RE = re.compile(r"^open\s+(.+)$", re.I)
 _MULTI_STEP_RE = re.compile(r"\b(?:and|then|into|for|search|type|click|with|after|before)\b|[,;]", re.I)
 
 
-async def _try_instant_windows_action(task_text: str, executor, live: bool, out) -> str | None:
+async def _try_instant_windows_action(
+    task_text: str, executor, live: bool, out, killswitch=None
+) -> str | None:
     """Execute simple single-step Windows app launches and browser/window
     shortcuts directly in ~50 ms (0 LLM turns, never clicks a Setup .exe)."""
     if sys.platform != "win32":
@@ -1263,6 +1265,8 @@ async def _try_instant_windows_action(task_text: str, executor, live: bool, out)
         return None
     if _STOP_ONLY_RE.match(cleaned):
         out("instant: stop")
+        if killswitch is not None:
+            killswitch.trigger("voice stop")
         return "Stopped."
     if _MULTI_STEP_RE.search(cleaned):
         return None
@@ -1889,7 +1893,9 @@ async def _run_async(args, cfg: Config) -> int:
             nonlocal task_active
             if speaker is not None:
                 speaker.stop()
-            instant_summary = await _try_instant_windows_action(text, executor, live, out)
+            instant_summary = await _try_instant_windows_action(
+                text, executor, live, out, killswitch=killswitch
+            )
             if instant_summary is not None:
                 tele.event("run_done", status="done", summary=instant_summary, turns=0, commands=1, error=None)
                 if speaker is not None:
@@ -2162,7 +2168,7 @@ def cmd_run(args) -> int:
             print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
             return 2
     # Before the live confirmation and before capture starts.
-    if not (args.voice or args.voice_file or (args.text or "").strip()):
+    if not (args.voice or args.voice_file or getattr(args, "live_voice", False) or (args.text or "").strip()):
         print("nothing to do: pass --text or --voice/--voice-file")
         return 2
     if args.live:

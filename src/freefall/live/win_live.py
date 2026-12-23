@@ -239,7 +239,9 @@ async def run_windows_live(
                     tele.event("voice_level", db=round(rms_dbfs(pcm), 1))
                 try:
                     await backend.send_audio(pcm, IN_RATE)
-                except Exception:
+                except Exception as exc:
+                    out(f"live mic error: {exc}")
+                    stop_ev.set()
                     break
 
     async def _pump_frames() -> None:
@@ -362,9 +364,9 @@ async def run_windows_live(
                 if ev.kind == "audio_out":
                     player.push(ev.audio)
                 elif ev.kind == "transcript_in":
-                    # Instant barge-in: stop speaking as soon as user speaks
-                    player.clear()
                     if ev.final and ev.text.strip():
+                        # Clear playback only on final transcript (not interim echo).
+                        player.clear()
                         out(f"voice final: {ev.text.strip()!r}")
                         user_buf = ""
                     elif ev.text:
